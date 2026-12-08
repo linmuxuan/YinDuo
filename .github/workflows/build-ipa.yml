@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-ipa:
     runs-on: macos-26
@@ -17,7 +21,7 @@ jobs:
       PROJECT: YinDuo.xcodeproj
 
     steps:
-      - name: Checkout (with submodules)
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -27,102 +31,136 @@ jobs:
         run: |
           set -euxo pipefail
           sw_vers
+          uname -m
           xcode-select -p
           xcodebuild -version
-          xcodebuild -showsdks | grep -i iphone || true
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
 
       - name: Install XcodeGen
         run: |
           set -euxo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen --version
 
-      - name: Generate Xcode project from project.yml
+      - name: Generate project from project.yml
         run: |
           set -euxo pipefail
-          chmod +x scripts/*.sh scripts/githooks/* || true
-          test -f Packages/QishuiTuner/Package.swift && echo "QishuiTuner present" || echo "QishuiTuner absent -> YD_QISHUI=false (feature auto-off)"
+          chmod +x scripts/*.sh 2>/dev/null || true
+          if [ -f Packages/QishuiTuner/Package.swift ]; then
+            echo "QishuiTuner present"
+          else
+            echo "QishuiTuner absent -> YD_QISHUI=false, 汽水音效自动关闭"
+          fi
           ./scripts/gen-project.sh
           test -d "$PROJECT"
-          xcodebuild -project "$PROJECT" -list -json | tee /tmp/list.json
+          echo "---- schemes ----"
+          xcodebuild -list -project "$PROJECT" || true
 
-      - name: Resolve Swift package dependencies
+      - name: Resolve Swift packages (network)
         run: |
           set -euxo pipefail
-          xcodebuild -resolvePackageDependencies -project "$PROJECT" -scheme "$SCHEME" \
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" -scheme "$SCHEME" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
-            || xcodebuild -resolvePackageDependencies -project "$PROJECT" \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm"
+            -derivedDataPath "$RUNNER_TEMP/dd-resolve"
 
-      - name: Build (archive, unsigned)
+      - name: Archive (unsigned)
         run: |
           set -euxo pipefail
-          mkdir -p build out
-          SCHEMES=$(python3 -c "import json;print(' '.join(json.load(open('/tmp/list.json'))['project']['schemes']))")
-          echo "schemes found: [$SCHEMES]"
-          COMMON=(
-            -project "$PROJECT"
-            -configuration Release
-            -sdk iphoneos
-            CODE_SIGNING_ALLOWED=NO
-            CODE_SIGNING_REQUIRED=NO
-            CODE_SIGN_IDENTITY=""
-            DEVELOPMENT_TEAM=""
-            ONLY_ACTIVE_ARCH=NO
-            ENABLE_USER_SCRIPT_SANDBOXING=NO
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm"
-          )
-          if [ -n "$SCHEMES" ]; then
-            echo "== archive with -scheme $SCHEME =="
-            xcodebuild archive "${COMMON[@]}" -scheme "$SCHEME" \
+          rm -rf build && mkdir -p build
+          set +e
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/YinDuo.xcarchive" \
+            -derivedDataPath "$PWD/build/dd" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            2>&1 | tee build/archive.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "archive failed (rc=$rc), falling back to plain build"
+            xcodebuild build \
+              -project "$PROJECT" \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
               -destination 'generic/platform=iOS' \
-              -archivePath "$PWD/build/YinDuo.xcarchive"
-          else
-            echo "== no shared scheme -> build with -target $SCHEME =="
-            xcodebuild build "${COMMON[@]}" -target "$SCHEME" \
-              -derivedDataPath "$PWD/build/dd"
+              -derivedDataPath "$PWD/build/dd" \
+              -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
+              DEVELOPMENT_TEAM="" \
+              ONLY_ACTIVE_ARCH=NO \
+              ENABLE_USER_SCRIPT_SANDBOXING=NO \
+              2>&1 | tee build/build.log
           fi
 
       - name: Package unsigned IPA
         id: pack
         run: |
           set -euxo pipefail
-          APP=$(find build -maxdepth 8 -name "YinDuo.app" -type d -print -quit)
+          APP=$(find build -name "YinDuo.app" -type d -prune -print | head -1)
           echo "APP=$APP"
           test -n "$APP"
-          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" 2>/dev/null || echo 0.10.0)
-          BVER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist" 2>/dev/null || echo 1)
-          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" 2>/dev/null || echo unknown)
+          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BVER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          EXE="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          echo "BID=$BID VER=$VER BVER=$BVER"
+          file "$EXE"
+          lipo -info "$EXE" || true
           IPA="YinDuo-${VER}-build${BVER}-unsigned.ipa"
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent out/Payload "$IPA"
-          ls -lh "$IPA"
+          ls -l "$IPA"
+          SIZE=$(stat -f%z "$IPA")
+          echo "SIZE=$SIZE"
           unzip -l "$IPA" | head -20
           shasum -a 256 "$IPA" | tee "$IPA.sha256"
-          echo "ipa=$IPA" >> "$GITHUB_OUTPUT"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
-          echo "bver=$BVER" >> "$GITHUB_OUTPUT"
-          echo "bid=$BID" >> "$GITHUB_OUTPUT"
           {
-            echo "### YinDuo unsigned IPA"
-            echo ""
+            echo "ipa=$IPA"
+            echo "size=$SIZE"
+            echo "ver=$VER"
+            echo "bver=$BVER"
+            echo "bid=$BID"
+          } >> "$GITHUB_OUTPUT"
+          {
             echo "| 项目 | 值 |"
             echo "| --- | --- |"
             echo "| 文件名 | \`$IPA\` |"
-            echo "| 大小 | $(du -h "$IPA" | cut -f1) |"
+            echo "| 大小 | $((SIZE/1024/1024)) MB |"
             echo "| Bundle ID | \`$BID\` |"
             echo "| 版本 | $VER (build $BVER) |"
-            echo "| 签名 | 未签名 |"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "| 架构 | $(lipo -archs "$EXE" 2>/dev/null || echo arm64) |"
+            echo "| 签名 | 未签名 (CODE_SIGNING_ALLOWED=NO) |"
+          } > ipa-summary.md
+          cat ipa-summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload IPA artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: YinDuo-unsigned-ipa
           path: |
             ${{ steps.pack.outputs.ipa }}
             ${{ steps.pack.outputs.ipa }}.sha256
+            ipa-summary.md
           if-no-files-found: error
           retention-days: 7
